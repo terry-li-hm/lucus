@@ -16,10 +16,21 @@ pub fn run(shell: &str) -> Result<()> {
             return Err(error).with_context(|| format!("failed to read {}", rc_file.display()));
         }
     };
-    if existing.contains(START_MARKER)
-        || existing.contains("lucus() {")
-        || existing.contains("function lucus")
-    {
+    // Even a malformed block can contain a function signature, so check markers first.
+    let mut markers = existing
+        .lines()
+        .filter(|line| matches!(*line, START_MARKER | END_MARKER));
+    let already_managed = match (markers.next(), markers.next(), markers.next()) {
+        (None, None, None) => false,
+        (Some(START_MARKER), Some(END_MARKER), None) => true,
+        _ => {
+            return Err(anyhow!(
+                "malformed lucus init markers in {}: expected exactly one opening marker followed by one closing marker; no changes made",
+                rc_file.display()
+            ));
+        }
+    };
+    if already_managed || existing.contains("lucus() {") || existing.contains("function lucus") {
         eprintln!(
             "lucus shell function already exists in {}, skipping",
             rc_file.display()

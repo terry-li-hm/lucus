@@ -1694,6 +1694,80 @@ fn init_zsh_writes_wrapper_under_isolated_home() {
 }
 
 #[test]
+fn init_marker_shape_rejects_malformed_blocks_without_changing_bytes() {
+    let cases = [
+        ("start-only", "# >>> lucus init >>>\nexport LOCAL=1\n"),
+        (
+            "end-only-with-manual-function",
+            "function lucus { echo manual; }\r\n# <<< lucus init <<<\r\n",
+        ),
+        ("reversed", "# <<< lucus init <<<\n# >>> lucus init >>>\n"),
+        (
+            "duplicate",
+            "# >>> lucus init >>>\n# <<< lucus init <<<\n# >>> lucus init >>>\n# <<< lucus init <<<\n",
+        ),
+        (
+            "nested",
+            "# >>> lucus init >>>\n# >>> lucus init >>>\n# <<< lucus init <<<\n# <<< lucus init <<<\n",
+        ),
+    ];
+    for (label, original) in cases {
+        let fx = Fixture::new(label);
+        let rc_file = fx.root.join(".bashrc");
+        fs::write(&rc_file, original).expect("write bashrc");
+
+        let output = fx.lucus(&["init", "bash"]);
+
+        let diagnostic = stderr(&output);
+        assert!(!output.status.success(), "{label}: {diagnostic}");
+        assert!(
+            diagnostic.contains("malformed lucus init markers") && diagnostic.contains(".bashrc"),
+            "{label}: unexpected stderr: {diagnostic}"
+        );
+        assert_eq!(
+            fs::read(&rc_file).expect("read bashrc"),
+            original.as_bytes(),
+            "{label}: bashrc bytes changed"
+        );
+    }
+}
+
+#[test]
+fn init_marker_shape_preserves_custom_managed_block_with_crlf() {
+    let fx = Fixture::new("init-custom-crlf");
+    let rc_file = fx.root.join(".zshrc");
+    let original = b"# >>> lucus init >>>\r\nlucus () { echo custom; }\r\n# <<< lucus init <<<\r\n";
+    fs::write(&rc_file, original).expect("write zshrc");
+
+    let output = fx.lucus(&["init", "zsh"]);
+
+    assert_success(&output);
+    assert!(stderr(&output).contains("already exists"));
+    assert_eq!(fs::read(&rc_file).expect("read zshrc").as_slice(), original);
+}
+
+#[test]
+fn init_marker_shape_installs_wrapper_after_quoted_marker() {
+    let fx = Fixture::new("init-quoted-marker");
+    let rc_file = fx.root.join(".bashrc");
+    let original = "printf '%s\\n' '# >>> lucus init >>>'\n";
+    fs::write(&rc_file, original).expect("write bashrc");
+
+    let output = fx.lucus(&["init", "bash"]);
+
+    assert_success(&output);
+    assert!(stderr(&output).contains("installed lucus shell wrapper"));
+    let rc = fs::read_to_string(&rc_file).expect("read bashrc");
+    let wrapper = rc.strip_prefix(original).expect("preserve original text");
+    assert!(wrapper.starts_with("# >>> lucus init >>>\nlucus() {\n"));
+    let markers: Vec<_> = rc
+        .lines()
+        .filter(|line| matches!(*line, "# >>> lucus init >>>" | "# <<< lucus init <<<"))
+        .collect();
+    assert_eq!(markers, ["# >>> lucus init >>>", "# <<< lucus init <<<"]);
+}
+
+#[test]
 fn init_unsupported_shell_fails() {
     let fx = Fixture::new("init-fish");
     let output = fx.lucus(&["init", "fish"]);
