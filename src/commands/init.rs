@@ -8,7 +8,14 @@ pub fn run(shell: &str) -> Result<()> {
     let rc_file = rc_path(shell)?;
     let block = wrapper_block(shell)?;
 
-    let existing = std::fs::read_to_string(&rc_file).unwrap_or_default();
+    // Only a missing rc file is safe to treat as empty; other read failures must not overwrite it.
+    let existing = match std::fs::read_to_string(&rc_file) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", rc_file.display()));
+        }
+    };
     if existing.contains(START_MARKER)
         || existing.contains("lucus() {")
         || existing.contains("function lucus")
@@ -214,6 +221,22 @@ mod tests {
             let rc = fs::read_to_string(home.path().join(".bashrc")).expect("bashrc");
             assert!(rc.starts_with("export FOO=1\n# >>> lucus init >>>\n"));
         });
+    }
+
+    #[test]
+    fn run_rejects_invalid_utf8_without_changing_rc_bytes() {
+        let home = TestDir::new("invalid-utf8");
+        let rc_file = home.path().join(".bashrc");
+        let original = b"# local preferences\n# \xff\n";
+        fs::write(&rc_file, original).expect("write invalid UTF-8 to bashrc");
+
+        let result = with_home(home.path(), || run("bash"));
+
+        result.expect_err("init should refuse a bashrc that is not valid UTF-8");
+        assert_eq!(
+            fs::read(&rc_file).expect("read bashrc").as_slice(),
+            original
+        );
     }
 
     #[test]
