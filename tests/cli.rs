@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1748,4 +1749,164 @@ fn failing_post_create_hook_exits_one() {
     let code = assert_failure(&output);
     assert_eq!(code, 1);
     assert!(stderr(&output).contains("hook command failed"));
+}
+
+const HOOK_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct HookBarrier<'a> {
+    root: &'a Path,
+}
+
+impl<'a> HookBarrier<'a> {
+    fn new(root: &'a Path) -> Self {
+        // POSIX sh with fractional sleep (Linux/macOS). Keep all markers outside
+        // the checkout; the watchdog waits at most 600 intervals of 50 ms.
+        fs::write(
+            root.join("background-hook.sh"),
+            r#"trap ': > "$HOME/hook-finished"' EXIT
+if IFS= read -r input; then
+    printf '%s\n' "$input"
+else
+    printf 'eof\n'
+fi > "$HOME/hook-stdin"
+printf 'HOOK-OUT\n'
+printf 'HOOK-ERR\n' >&2
+printf 'started\n' >> "$HOME/hook-ready"
+checks=0
+while [ ! -f "$HOME/hook-release" ]; do
+    [ -d "$HOME" ] && [ "$checks" -lt 600 ] || exit 1
+    sleep 0.05
+    checks=$((checks + 1))
+done
+"#,
+        )
+        .expect("write background hook probe");
+        Self { root }
+    }
+
+    fn wait_for(&self, marker: &str) -> bool {
+        let deadline = Instant::now() + HOOK_TEST_TIMEOUT;
+        while !self.root.join(marker).is_file() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    fn release(&self) {
+        fs::write(self.root.join("hook-release"), "").expect("release background hook");
+        assert!(
+            self.wait_for("hook-finished"),
+            "hook must exit after release"
+        );
+    }
+}
+
+impl Drop for HookBarrier<'_> {
+    fn drop(&mut self) {
+        // Also release the helper on assertion failure, before fixture cleanup.
+        let _ = fs::write(self.root.join("hook-release"), "");
+    }
+}
+
+#[test]
+fn new_detaches_background_hook_stdio_before_hook_exits() {
+    let fx = Fixture::new("background-stdio");
+    let barrier = HookBarrier::new(&fx.root);
+    fx.write_config(
+        r#"[hooks]
+post_create_bg = ['exec sh "$HOME/background-hook.sh"']
+"#,
+    );
+    let input = fx.root.join("caller-input");
+    fs::write(&input, b"caller input\n").expect("write caller input");
+    let mut command = fx.lucus_command(&fx.repo, &["new", "feat-background"]);
+    command.stdin(Stdio::from(
+        fs::File::open(input).expect("open caller input"),
+    ));
+
+    // Command::output waits for both capture pipes to reach EOF. Keep the release
+    // marker absent until we know whether capture can finish with the hook alive.
+    let (send, capture) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(command.output());
+    });
+    assert!(barrier.wait_for("hook-ready"), "background hook must start");
+    let output_while_waiting = capture.recv_timeout(HOOK_TEST_TIMEOUT);
+    let hook_finished = fx.root.join("hook-finished").exists();
+    barrier.release();
+    let output = match output_while_waiting {
+        Ok(result) => result.expect("lucus should run"),
+        Err(err) => {
+            let after_release = capture.recv_timeout(HOOK_TEST_TIMEOUT);
+            panic!(
+                "capture did not reach EOF before hook release: {err}; after release: {after_release:?}"
+            );
+        }
+    };
+
+    assert!(
+        !hook_finished,
+        "capture must finish while the hook is waiting"
+    );
+    assert_success(&output);
+    let path = fx.root.canonicalize().unwrap().join("repo.feat-background");
+    assert_eq!(stdout(&output), format!("{}\n", path.display()));
+    assert!(!stderr(&output).contains("HOOK-ERR"), "{}", stderr(&output));
+    assert_eq!(fs::read(fx.root.join("hook-stdin")).unwrap(), b"eof\n");
+}
+
+#[test]
+fn new_retains_checkout_after_partial_background_hook_launch() {
+    let fx = Fixture::new("background-partial");
+    let barrier = HookBarrier::new(&fx.root);
+    // The first hook closes its own streams so this test isolates rollback.
+    // TOML decodes the second command's escaped NUL, which Command cannot spawn.
+    fx.write_config(
+        r#"[hooks]
+post_create_bg = ['exec sh "$HOME/background-hook.sh" </dev/null >/dev/null 2>&1', "invalid\u0000argument"]
+"#,
+    );
+    let branch = "feat-partial";
+    let output = fx.lucus(&["new", branch]);
+    assert!(barrier.wait_for("hook-ready"), "first hook must start");
+    assert!(
+        !fx.root.join("hook-finished").exists(),
+        "hook must still be waiting"
+    );
+    assert_eq!(assert_failure(&output), 1);
+    assert!(output.stdout.is_empty(), "failure must not print a path");
+
+    let path = fx.root.canonicalize().unwrap().join("repo.feat-partial");
+    let diagnostic = stderr(&output);
+    assert!(
+        path.join("README.md").is_file(),
+        "checkout lost: {diagnostic}"
+    );
+    assert_eq!(
+        stdout(&git(&path, &fx.root, &["symbolic-ref", "--short", "HEAD"])).trim(),
+        branch
+    );
+    git(
+        &fx.repo,
+        &fx.root,
+        &["show-ref", "--verify", "refs/heads/feat-partial"],
+    );
+    assert!(
+        diagnostic.contains("launched 1 of 2 background hooks"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("failed to spawn background hook command"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains(&format!("worktree {} and branch {branch}", path.display())),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("completed"), "{diagnostic}");
+    barrier.release();
+    assert_eq!(fs::read(fx.root.join("hook-ready")).unwrap(), b"started\n");
 }

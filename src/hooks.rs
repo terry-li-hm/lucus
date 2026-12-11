@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug)]
 pub struct HookContext {
@@ -13,19 +13,46 @@ pub struct HookContext {
 
 pub fn run_blocking(commands: &[String], ctx: &HookContext) -> Result<()> {
     for command in commands {
-        run_one(command, ctx, false)?;
+        let status = hook_command(command, ctx)?
+            .status()
+            .with_context(|| format!("failed to execute hook command: {command}"))?;
+        ensure!(
+            status.success(),
+            "hook command failed with status {status}: {command}"
+        );
     }
     Ok(())
 }
 
-pub fn run_background(commands: &[String], ctx: &HookContext) -> Result<()> {
-    for command in commands {
-        run_one(command, ctx, true)?;
+#[derive(Debug)]
+pub struct BackgroundLaunchFailure {
+    pub launched: usize,
+    pub error: anyhow::Error,
+}
+
+pub fn run_background(
+    commands: &[String],
+    ctx: &HookContext,
+) -> Result<(), BackgroundLaunchFailure> {
+    for (launched, command) in commands.iter().enumerate() {
+        spawn_background(command, ctx)
+            .map_err(|error| BackgroundLaunchFailure { launched, error })?;
     }
     Ok(())
 }
 
-fn run_one(command: &str, ctx: &HookContext, background: bool) -> Result<()> {
+fn spawn_background(command: &str, ctx: &HookContext) -> Result<()> {
+    // A background hook must not consume caller input or keep capture pipes open.
+    hook_command(command, ctx)?
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to spawn background hook command: {command:?}"))?;
+    Ok(())
+}
+
+fn hook_command(command: &str, ctx: &HookContext) -> Result<Command> {
     let worktree_path = path_to_env_value(&ctx.worktree_path)?;
     let repo_root = path_to_env_value(&ctx.repo_root)?;
 
@@ -38,22 +65,7 @@ fn run_one(command: &str, ctx: &HookContext, background: bool) -> Result<()> {
         .env("LUCUS_REPO", repo_root)
         .env("LUCUS_AGENT", ctx.agent.as_deref().unwrap_or(""))
         .env("LUCUS_TASK", ctx.task.as_deref().unwrap_or(""));
-
-    if background {
-        process
-            .spawn()
-            .with_context(|| format!("failed to spawn background hook command: {command}"))?;
-    } else {
-        let status = process
-            .status()
-            .with_context(|| format!("failed to execute hook command: {command}"))?;
-
-        ensure!(
-            status.success(),
-            "hook command failed with status {status}: {command}"
-        );
-    }
-    Ok(())
+    Ok(process)
 }
 
 fn path_to_env_value(path: &Path) -> Result<String> {

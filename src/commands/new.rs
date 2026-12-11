@@ -25,47 +25,57 @@ pub fn run(config: &Config, branch: &str) -> Result<()> {
 
     git::worktree_add(&repo_root, branch, &target_path)?;
 
+    let hook_context = HookContext {
+        branch: branch.to_owned(),
+        worktree_path: target_path.clone(),
+        repo_root: repo_root.clone(),
+        agent: None,
+        task: None,
+    };
+    let rollback_if_safe = |err, copied: &[CopiedFile]| {
+        handle_creation_failure(&repo_root, &target_path, branch, &base_sha, copied, err)
+    };
+
     // Exact records of the copies lucus completed, appended only after each
     // successful copy so they survive a mid-copy failure intact.
     let mut copied: Vec<CopiedFile> = Vec::new();
-    if let Err(err) = finalize_creation(config, branch, &repo_root, &target_path, &mut copied) {
-        return Err(handle_creation_failure(
-            &repo_root,
-            &target_path,
-            branch,
-            &base_sha,
-            &copied,
-            err,
+    prepare_creation(config, &hook_context, &mut copied)
+        .map_err(|err| rollback_if_safe(err, &copied))?;
+
+    let background_hooks = &config.hooks.post_create_bg;
+    if let Err(failure) = hooks::run_background(background_hooks, &hook_context) {
+        let launched = failure.launched;
+        let err = failure.error.context(format!(
+            "launched {launched} of {} background hooks",
+            background_hooks.len()
         ));
+        if launched == 0 {
+            return Err(rollback_if_safe(err, &copied));
+        }
+
+        // A clean checkout now says nothing about what a launched hook may do
+        // next. Leave both the checkout and the branch alone.
+        return Err(err.context(format!(
+            "background hook launch stopped; worktree {} and branch {branch} are retained \
+             because launched hooks may still be running",
+            target_path.display()
+        )));
     }
 
     println!("{}", target_path.display());
     Ok(())
 }
 
-/// Everything that runs after `git worktree add` and can fail while the
-/// worktree and branch already exist.
-fn finalize_creation(
+fn prepare_creation(
     config: &Config,
-    branch: &str,
-    repo_root: &Path,
-    target_path: &Path,
+    hook_context: &HookContext,
     copied: &mut Vec<CopiedFile>,
 ) -> Result<()> {
+    let repo_root = &hook_context.repo_root;
+    let target_path = &hook_context.worktree_path;
     files::copy_env_files(repo_root, target_path, &config.files.copy, copied)?;
     files::ensure_gitignore(repo_root, target_path)?;
-
-    let hook_context = HookContext {
-        branch: branch.to_owned(),
-        worktree_path: target_path.to_path_buf(),
-        repo_root: repo_root.to_path_buf(),
-        agent: None,
-        task: None,
-    };
-
-    hooks::run_blocking(&config.hooks.post_create, &hook_context)?;
-    hooks::run_background(&config.hooks.post_create_bg, &hook_context)?;
-    Ok(())
+    hooks::run_blocking(&config.hooks.post_create, hook_context)
 }
 
 /// On a creation failure, roll back only when deterministic checks prove the
