@@ -1703,6 +1703,44 @@ fn init_unsupported_shell_fails() {
 }
 
 #[test]
+fn config_lookup_obstruction_prevents_init() {
+    let fixture = Fixture::new("config-obstruction");
+    // A regular file in either platform's config layout makes lookup fail,
+    // rather than just leaving config.toml absent.
+    let config_directories = [
+        fixture.root.join(".config/lucus"),
+        fixture.root.join("Library/Application Support/lucus"),
+    ];
+    let blocker_contents: &[u8] = b"not a config directory\n";
+    for config_directory in &config_directories {
+        fs::create_dir_all(config_directory.parent().expect("config directory parent"))
+            .expect("create config directory parent");
+        fs::write(config_directory, blocker_contents).expect("write config directory blocker");
+    }
+
+    let output = fixture.lucus(&["init", "zsh"]);
+    assert_eq!(assert_failure(&output), 1);
+    let diagnostic = stderr(&output);
+    let reports_config_path = config_directories.iter().any(|config_directory| {
+        diagnostic.contains(&format!(
+            "failed to read config file at {}",
+            config_directory.join("config.toml").display()
+        ))
+    });
+    assert!(reports_config_path, "unexpected stderr: {diagnostic}");
+    for config_directory in &config_directories {
+        assert_eq!(
+            fs::read(config_directory).expect("read config directory blocker"),
+            blocker_contents
+        );
+    }
+    assert!(
+        !fixture.root.join(".zshrc").exists(),
+        "init must not write shell settings when config lookup fails"
+    );
+}
+
+#[test]
 fn malformed_config_fails_non_list_commands() {
     let fx = Fixture::new("bad-config");
     fx.write_config("[worktree\n");

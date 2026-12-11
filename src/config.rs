@@ -56,19 +56,25 @@ fn default_default_branch() -> String {
 }
 
 pub fn load() -> Result<Config> {
-    let dirs =
+    let project_dirs =
         ProjectDirs::from("", "", "lucus").context("cannot determine lucus config directory")?;
-    let path = dirs.config_dir().join("config.toml");
+    let config_path = project_dirs.config_dir().join("config.toml");
 
-    if !path.exists() {
-        return Ok(Config::default());
-    }
+    // Read directly so a lookup failure is not mistaken for a missing file.
+    let config_contents = match std::fs::read_to_string(&config_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Config::default());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to read config file at {}", config_path.display())
+            });
+        }
+    };
 
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read config file at {}", path.display()))?;
-
-    let config: Config = toml::from_str(&raw)
-        .with_context(|| format!("failed to parse config file at {}", path.display()))?;
+    let config: Config = toml::from_str(&config_contents)
+        .with_context(|| format!("failed to parse config file at {}", config_path.display()))?;
 
     Ok(config)
 }
