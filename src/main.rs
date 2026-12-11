@@ -59,7 +59,12 @@ enum Command {
     },
 
     /// Install shell wrapper to rc file.
-    Init { shell: String },
+    Init {
+        shell: String,
+        /// Write the managed wrapper to stdout without changing shell settings.
+        #[arg(long)]
+        print: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -77,6 +82,8 @@ fn run() -> anyhow::Result<()> {
         git::check_environment()?;
     }
     match cli.command {
+        // Print is independent of user configuration and shell settings.
+        Command::Init { shell, print: true } => commands::init::print(&shell),
         Command::List => {
             let format = output::detect_format(cli.json);
             commands::list::run(format)
@@ -88,7 +95,7 @@ fn run() -> anyhow::Result<()> {
                 Command::Remove { branch, force } => commands::remove::run(&config, &branch, force),
                 Command::Query { branch } => commands::query::run(&config, &branch),
                 Command::Switch { branch } => commands::switch::run(&config, &branch),
-                Command::Init { shell } => commands::init::run(&shell),
+                Command::Init { shell, .. } => commands::init::run(&shell),
                 Command::List => unreachable!(),
             }
         }
@@ -175,7 +182,10 @@ mod tests {
     fn parses_init_shell() {
         let cli = Cli::try_parse_from(["lucus", "init", "zsh"]).unwrap();
         match cli.command {
-            Command::Init { shell } => assert_eq!(shell, "zsh"),
+            Command::Init { shell, print } => {
+                assert_eq!(shell, "zsh");
+                assert!(!print);
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

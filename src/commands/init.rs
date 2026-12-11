@@ -1,8 +1,34 @@
 use anyhow::{Context, Result, anyhow};
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 const START_MARKER: &str = "# >>> lucus init >>>";
 const END_MARKER: &str = "# <<< lucus init <<<";
+
+pub fn print(shell: &str) -> Result<()> {
+    let block = wrapper_block(shell)?;
+    write_stdout(block.as_bytes()).context("failed to write shell wrapper to stdout")
+}
+
+fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+    let stdout = io::stdout();
+    // Use a file handle so Stdout cannot silently discard writes to an invalid descriptor.
+    #[cfg(unix)]
+    let mut output = {
+        use std::os::fd::AsFd;
+        std::fs::File::from(stdout.as_fd().try_clone_to_owned()?)
+    };
+    #[cfg(windows)]
+    let mut output = {
+        use std::os::windows::io::AsHandle;
+        std::fs::File::from(stdout.as_handle().try_clone_to_owned()?)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mut output = stdout.lock();
+
+    output.write_all(bytes)?;
+    output.flush()
+}
 
 pub fn run(shell: &str) -> Result<()> {
     let rc_file = rc_path(shell)?;

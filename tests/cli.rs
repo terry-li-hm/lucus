@@ -1883,6 +1883,101 @@ fn init_unsupported_shell_fails() {
 }
 
 #[test]
+fn init_print_only_matches_installed_wrapper_without_changing_settings() {
+    let fixture = Fixture::new("init-print");
+    for (shell, rc_name, original) in [
+        (
+            "bash",
+            ".bashrc",
+            &b"# >>> lucus init >>>\nexport LOCAL=1\n"[..],
+        ),
+        ("zsh", ".zshrc", &b"# non-UTF-8: \xff\n"[..]),
+    ] {
+        let install = fixture.lucus_in(&fixture.root, &["init", shell]);
+        assert_success(&install);
+        let installed = fs::read(fixture.root.join(rc_name)).expect("read installed wrapper");
+        assert!(installed.starts_with(b"# >>> lucus init >>>\n"));
+        assert!(installed.ends_with(b"# <<< lucus init <<<\n"));
+
+        let print_home = fixture.root.join(format!("print-{shell}"));
+        fs::create_dir(&print_home).expect("create separate print home");
+        let mut print = fixture.lucus_command(&fixture.root, &["init", shell, "--print"]);
+        apply_isolation(&mut print, &print_home);
+
+        let missing = print.output().expect("print with missing settings");
+        assert_success(&missing);
+        assert_eq!(missing.stdout, installed, "{shell}");
+        assert!(missing.stderr.is_empty(), "{}", stderr(&missing));
+        assert!(fs::read_dir(&print_home).unwrap().next().is_none());
+
+        let print_rc = print_home.join(rc_name);
+        fs::write(&print_rc, original).expect("write invalid shell settings");
+        let existing = print.output().expect("print with existing settings");
+        assert_success(&existing);
+        assert_eq!(existing.stdout, installed, "{shell}");
+        assert!(existing.stderr.is_empty(), "{}", stderr(&existing));
+        assert_eq!(
+            fs::read(&print_rc).expect("read unchanged settings"),
+            original
+        );
+    }
+}
+
+#[test]
+fn init_print_only_works_outside_git_without_home_and_with_obstructed_config() {
+    let fixture = Fixture::new("init-print-no-home");
+    let xdg = fixture.root.join(".config/lucus");
+    let macos = fixture.root.join("Library/Application Support/lucus");
+    let obstruction = b"not a config directory\n";
+    for path in [&xdg, &macos] {
+        fs::create_dir_all(path.parent().unwrap()).expect("create config parent");
+        fs::write(path, obstruction).expect("obstruct config lookup");
+    }
+
+    // The fixture repository is a child of this cwd, not an ancestor.
+    let mut print = fixture.lucus_command(&fixture.root, &["init", "bash", "--print"]);
+    let obstructed = print.output().expect("print with obstructed config");
+    assert_success(&obstructed);
+    assert!(obstructed.stdout.starts_with(b"# >>> lucus init >>>\n"));
+    let no_home = print
+        .env_remove("HOME")
+        .output()
+        .expect("print without HOME");
+    assert_success(&no_home);
+    assert_eq!(no_home.stdout, obstructed.stdout);
+    assert!(!fixture.root.join(".bashrc").try_exists().unwrap());
+    for path in [&xdg, &macos] {
+        assert_eq!(fs::read(path).unwrap(), obstruction);
+    }
+}
+
+#[test]
+fn init_print_only_rejects_unsupported_shell_without_output() {
+    let fixture = Fixture::new("init-print-unsupported");
+    let output = fixture.lucus_in(&fixture.root, &["init", "fish", "--print"]);
+    assert_eq!(assert_failure(&output), 1);
+    assert!(stderr(&output).contains("unsupported shell 'fish'"));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn init_print_only_reports_stdout_write_failure() {
+    let fixture = Fixture::new("init-print-stdout-error");
+    let destination = fixture.root.join("read-only-stdout");
+    fs::write(&destination, b"unchanged\n").expect("create stdout destination");
+    // A read-only descriptor fails writes even when the test user owns the file.
+    let read_only = fs::File::open(&destination).expect("open stdout destination read-only");
+    let output = fixture
+        .lucus_command(&fixture.root, &["init", "bash", "--print"])
+        .stdout(Stdio::from(read_only))
+        .output()
+        .expect("lucus should report the stdout error");
+    assert_eq!(assert_failure(&output), 1);
+    assert!(stderr(&output).contains("failed to write shell wrapper to stdout"));
+    assert_eq!(fs::read(destination).unwrap(), b"unchanged\n");
+}
+
+#[test]
 fn config_lookup_obstruction_prevents_init() {
     let fixture = Fixture::new("config-obstruction");
     // A regular file in either platform's config layout makes lookup fail,
