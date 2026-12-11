@@ -241,8 +241,8 @@ fn verified_worktrees(repo_root: &Path) -> Result<Vec<(String, Identity)>> {
         let path = match wt.path().canonicalize() {
             Ok(path) => path,
             // The registered directory is gone (out-of-band loss). Skip the
-            // stale registration so listings keep working; removal recovers
-            // via `git worktree prune`.
+            // stale registration so listings keep working; removal verifies
+            // absence separately before recovering the named registration.
             Err(_) => continue,
         };
         let Ok(wt_repo) = Repository::open(&path) else {
@@ -291,98 +291,234 @@ pub fn find_worktree_by_branch(repo_root: &Path, branch: &str) -> Result<Option<
     Ok(None)
 }
 
-/// A registered worktree whose working directory no longer exists.
-#[derive(Clone, Debug)]
+/// The exact registration selected before the branch merge preflight.
+#[derive(Debug, PartialEq, Eq)]
 pub struct StaleWorktree {
-    pub name: String,
-    pub branch: Option<String>,
+    origin: Identity,
+    name: String,
+    branch: String,
+    path: PathBuf,
+    missing_root: PathBuf,
 }
 
 impl StaleWorktree {
-    /// Prune may succeed without removing a locked registration. Check the
-    /// exact admin entry, not the stale list (a checkout can reappear).
-    pub fn ensure_pruned(&self, repo_root: &Path) -> Result<()> {
-        let admin = Identity::open(repo_root)?
-            .common
-            .join("worktrees")
-            .join(&self.name);
-        match fs::symlink_metadata(admin) {
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Ok(_) => anyhow::bail!(
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn prune(&self, repo_root: &Path) -> Result<()> {
+        let changed = || {
+            format!(
+                "worktree registration '{}' changed; refusing recovery",
+                self.name
+            )
+        };
+        let (current, worktree) =
+            recovery_target(repo_root, &self.branch)?.with_context(changed)?;
+        ensure!(current == *self, "{}", changed());
+
+        let admins = self.origin.common.join("worktrees");
+        let admin = admins.join(&self.name);
+        let retained = || {
+            format!(
                 "worktree registration '{}' was retained; no branch deletion was attempted",
                 self.name
-            ),
-            Err(err) => Err(err).with_context(|| {
-                format!(
-                    "cannot verify prune of registration '{}'; no branch deletion was attempted",
-                    self.name
-                )
-            }),
+            )
+        };
+        ensure!(
+            registration_metadata(&admins)?.is_some_and(|meta| meta.is_dir())
+                && registration_metadata(&admin)?.is_some_and(|meta| meta.is_dir()),
+            "{}",
+            changed()
+        );
+        // A lock entry of any kind protects the registration, even under force.
+        ensure!(
+            registration_metadata(&admin.join("locked"))?.is_none(),
+            "{}",
+            retained()
+        );
+        ensure!(
+            missing_checkout_root(&self.path)?.as_ref() == Some(&self.missing_root),
+            "{}",
+            changed()
+        );
+        // Default libgit2 options protect live and locked worktrees and never
+        // remove checkout files. This handle addresses only the verified name.
+        worktree.prune(None).with_context(retained)?;
+
+        // Check the actual admin entry, not a filtered list that could hide a
+        // retained record. Also refuse branch deletion if the path reappeared.
+        ensure!(Identity::open(repo_root)? == self.origin, "{}", changed());
+        if let Some(metadata) = registration_metadata(&admins)? {
+            ensure!(metadata.is_dir(), "{}", changed());
+            ensure!(registration_metadata(&admin)?.is_none(), "{}", retained());
         }
+        ensure!(
+            missing_checkout_root(&self.path)?.as_ref() == Some(&self.missing_root),
+            "{}; no branch deletion was attempted",
+            changed()
+        );
+        Ok(())
     }
 }
 
-/// List registered worktrees whose directories are missing.
-///
-/// The branch is read from the worktree's administrative `HEAD` file, which
-/// survives the loss of the working directory; `None` means the stale
-/// registration is detached or unreadable.
-pub fn stale_worktrees(repo_root: &Path) -> Result<Vec<StaleWorktree>> {
+pub fn find_stale_worktree(repo_root: &Path, branch: &str) -> Result<Option<StaleWorktree>> {
+    Ok(recovery_target(repo_root, branch)?.map(|(target, _)| target))
+}
+
+fn recovery_target(
+    repo_root: &Path,
+    branch: &str,
+) -> Result<Option<(StaleWorktree, git2::Worktree)>> {
     let repo = Repository::open(repo_root)
         .with_context(|| format!("failed to open repository at {}", repo_root.display()))?;
-
-    Identity::at_root(repo_root, &repo)?;
-    let mut stale = Vec::new();
-    for name in repo
-        .worktrees()
-        .context("failed to list worktrees")?
-        .iter()
-        .flatten()
-    {
-        let Ok(wt) = repo.find_worktree(name) else {
-            continue;
-        };
-        if wt.path().canonicalize().is_ok() {
-            continue; // live worktree
-        }
-        let branch = read_worktree_admin_head_branch(&repo, name);
-        stale.push(StaleWorktree {
-            name: name.to_owned(),
-            branch,
-        });
-    }
-    Ok(stale)
-}
-
-fn read_worktree_admin_head_branch(repo: &Repository, name: &str) -> Option<String> {
-    let head_path = repo.commondir().join("worktrees").join(name).join("HEAD");
-    let head = fs::read_to_string(head_path).ok()?;
-    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
-    Some(branch.to_owned())
-}
-
-/// Prune registrations whose working directories are missing.
-///
-/// Bounded recovery: plain `git worktree prune` only removes administrative
-/// metadata for directories that no longer exist — it never deletes a live
-/// directory or a branch.
-pub fn prune_stale_worktrees(repo_root: &Path) -> Result<()> {
-    let output = git_command(repo_root)?
-        .args(["worktree", "prune"])
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to execute git worktree prune in {}",
-                repo_root.display()
-            )
-        })?;
-
+    let origin = Identity::at_root(repo_root, &repo)?;
+    let admins = origin.common.join("worktrees");
+    let Some(metadata) = registration_metadata(&admins)? else {
+        return Ok(None);
+    };
     ensure!(
-        output.status.success(),
-        "git worktree prune failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
+        metadata.is_dir(),
+        "invalid worktree registry at {}",
+        admins.display()
     );
-    Ok(())
+
+    // Inspect every admin entry: a filtered inventory can omit malformed
+    // records and leave us unable to prove the target branch is unique.
+    let expected_head = format!("ref: refs/heads/{branch}");
+    let mut matched = None;
+    let mut missing_roots = Vec::new();
+    for entry in fs::read_dir(&admins).context("cannot read worktree registry")? {
+        let entry = entry.context("cannot read worktree registration")?;
+        let admin = entry.path();
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow!("invalid worktree registration name at {}", admin.display()))?;
+        ensure!(
+            entry.file_type()?.is_dir(),
+            "invalid worktree registration '{name}'"
+        );
+        let head = read_registration_file(&admin.join("HEAD"))?;
+        let valid_head = if let Some(reference) = head.strip_prefix(b"ref: ") {
+            reference.starts_with(b"refs/heads/")
+                && std::str::from_utf8(reference).is_ok_and(git2::Reference::is_valid_name)
+        } else {
+            head.len() == 40 && head.iter().all(u8::is_ascii_hexdigit)
+        };
+        ensure!(valid_head, "invalid HEAD in worktree registration '{name}'");
+
+        let gitdir = read_registration_file(&admin.join("gitdir"))?;
+        let common = read_registration_file(&admin.join("commondir"))?;
+        let worktree = repo
+            .find_worktree(&name)
+            .with_context(|| format!("cannot read worktree registration '{name}'"))?;
+        let path = worktree.path().to_path_buf();
+        ensure!(
+            worktree.name() == Some(name.as_str())
+                && gitdir == path.join(".git").as_os_str().as_encoded_bytes()
+                && (common == b"../.." || common == origin.common.as_os_str().as_encoded_bytes()),
+            "cannot verify worktree registration '{name}'"
+        );
+        let missing_root = missing_checkout_root(&path)?;
+        if let Some(root) = &missing_root {
+            missing_roots.push(root.clone());
+        }
+        if head == expected_head.as_bytes() {
+            ensure!(
+                matched.is_none(),
+                "multiple worktree registrations for branch {branch}"
+            );
+            let missing_root = missing_root.with_context(|| {
+                format!(
+                    "worktree registration '{name}' has a checkout entry at {}; refusing recovery",
+                    path.display()
+                )
+            })?;
+            matched = Some((
+                StaleWorktree {
+                    origin: origin.clone(),
+                    name,
+                    branch: branch.to_owned(),
+                    path,
+                    missing_root,
+                },
+                worktree,
+            ));
+        }
+    }
+    if let Some((target, _)) = &matched {
+        ensure!(
+            missing_roots
+                .iter()
+                .filter(|root| *root == &target.missing_root)
+                .count()
+                == 1,
+            "multiple worktree registrations for {}",
+            target.path.display()
+        );
+        // Force skips ancestry, not proof that the recorded branch exists.
+        let reference = repo
+            .find_reference(&format!("refs/heads/{branch}"))
+            .with_context(|| format!("cannot find branch {branch}"))?;
+        let tip = reference
+            .target()
+            .with_context(|| format!("cannot verify the direct ref for branch {branch}"))?;
+        repo.find_commit(tip)
+            .with_context(|| format!("cannot verify the commit for branch {branch}"))?;
+    }
+    Ok(matched)
+}
+
+fn registration_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+fn read_registration_file(path: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        registration_metadata(path)?.is_some_and(|meta| meta.is_file()),
+        "not a regular worktree metadata file: {}",
+        path.display()
+    );
+    let mut bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    Ok(bytes)
+}
+
+/// Return the physical destination only when the checkout entry is missing.
+fn missing_checkout_root(path: &Path) -> Result<Option<PathBuf>> {
+    ensure!(
+        path.is_absolute() && normalize_absolute_path(path)? == path,
+        "invalid registered checkout path: {}",
+        path.display()
+    );
+    // `canonicalize` or `metadata` on the whole path would report NotFound
+    // for a dangling symlink too. Inspect each absent prefix until we find
+    // an existing ancestor that actually resolves to a directory.
+    for ancestor in path.ancestors() {
+        if registration_metadata(ancestor)?.is_none() {
+            continue;
+        }
+        if ancestor == path {
+            return Ok(None);
+        }
+        let physical = ancestor
+            .canonicalize()
+            .with_context(|| format!("cannot resolve checkout ancestor {}", ancestor.display()))?;
+        ensure!(
+            fs::metadata(&physical)?.is_dir(),
+            "not a checkout directory: {}",
+            physical.display()
+        );
+        return Ok(Some(physical.join(path.strip_prefix(ancestor)?)));
+    }
+    anyhow::bail!("cannot verify absence of checkout at {}", path.display())
 }
 
 /// Read a commit id (or any revision) via `git rev-parse --verify`.
@@ -1490,7 +1626,7 @@ mod tests {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         worktree_add(repo.path(), "feat-gone", &wt).expect("worktree add");
-        fs::remove_dir_all(&wt).expect("out-of-band directory loss");
+        fs::rename(&wt, repo.path().join("parked-gone")).expect("park checkout");
 
         let entries = list_worktrees(repo.path()).expect("list must not brick");
         assert_eq!(entries.len(), 1, "only the live main worktree remains");
@@ -1501,9 +1637,16 @@ mod tests {
             "stale registration must not resolve"
         );
 
-        prune_stale_worktrees(repo.path()).expect("prune");
+        let target = find_stale_worktree(repo.path(), "feat-gone")
+            .expect("find stale registration")
+            .expect("matching branch");
+        let admin = repo.path().join(".git/worktrees").join(target.name());
+        assert!(admin.is_dir(), "registration must exist before recovery");
+        target
+            .prune(repo.path())
+            .expect("prune only named registration");
         assert!(
-            !repo.path().join("worktrees").join("feat-gone").exists(),
+            !admin.exists(),
             "stale administrative metadata must be pruned"
         );
         branch_delete(repo.path(), "feat-gone", false).expect("cleanup branch");
@@ -1578,14 +1721,11 @@ mod tests {
             "keep me"
         );
         assert!(
-            stale_worktrees(repo.path()).expect("stale").is_empty(),
-            "a present directory is never stale"
+            find_stale_worktree(repo.path(), "feat-broken").is_err(),
+            "recovery must refuse a present but malformed worktree"
         );
-        prune_stale_worktrees(repo.path()).expect("prune");
-        assert!(
-            malformed.exists(),
-            "prune must not remove the malformed worktree"
-        );
+        assert!(abs_target.with_extension("broken").is_dir());
+        assert!(malformed.exists(), "recovery must not remove the worktree");
         assert!(
             branch_exists(repo.path(), "feat-broken"),
             "branch must survive"
@@ -1601,24 +1741,25 @@ mod tests {
     }
 
     #[test]
-    fn stale_worktrees_reports_missing_directory_and_branch() {
-        let repo = init_repo("stale-report");
-        let wt = repo.path().parent().unwrap().join(format!(
-            "lucus-wt-report-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        worktree_add(repo.path(), "feat-report", &wt).expect("worktree add");
-        assert!(stale_worktrees(repo.path()).expect("stale").is_empty());
-        fs::remove_dir_all(&wt).expect("out-of-band directory loss");
+    fn find_stale_worktree_matches_only_the_missing_branch_registration() {
+        let workspace = TestDir::new("stale-report");
+        let root = workspace.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let wt = root.join("checkout");
+        init_repo_at(&repo);
+        worktree_add(&repo, "feat-report", &wt).expect("worktree add");
+        assert!(find_stale_worktree(&repo, "feat-report").is_err());
+        fs::rename(&wt, workspace.path().join("parked")).expect("park checkout");
 
-        let stale = stale_worktrees(repo.path()).expect("stale");
-        assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].branch.as_deref(), Some("feat-report"));
+        assert!(find_stale_worktree(&repo, "other").unwrap().is_none());
+        let stale = find_stale_worktree(&repo, "feat-report").unwrap().unwrap();
+        assert_eq!(stale.name(), "checkout");
+        assert_eq!(stale.branch, "feat-report");
+        assert_eq!(stale.path, wt);
 
-        prune_stale_worktrees(repo.path()).expect("prune");
-        assert!(stale_worktrees(repo.path()).expect("stale").is_empty());
-        branch_delete(repo.path(), "feat-report", false).expect("cleanup branch");
+        stale.prune(&repo).expect("prune only named registration");
+        assert!(find_stale_worktree(&repo, "feat-report").unwrap().is_none());
+        branch_delete(&repo, "feat-report", false).expect("cleanup branch");
     }
 
     #[test]
@@ -1636,9 +1777,13 @@ mod tests {
         ));
         worktree_add(repo.path(), "feat-live", &live).expect("worktree add live");
         worktree_add(repo.path(), "feat-dead", &dead).expect("worktree add dead");
-        fs::remove_dir_all(&dead).expect("out-of-band directory loss");
+        fs::rename(&dead, repo.path().join("parked-dead")).expect("park checkout");
 
-        prune_stale_worktrees(repo.path()).expect("prune");
+        find_stale_worktree(repo.path(), "feat-dead")
+            .expect("find stale registration")
+            .expect("matching branch")
+            .prune(repo.path())
+            .expect("prune only named registration");
 
         assert!(
             live.exists(),
@@ -1658,6 +1803,115 @@ mod tests {
         worktree_remove(repo.path(), &live, false).expect("cleanup");
         branch_delete(repo.path(), "feat-live", false).expect("cleanup branch");
         branch_delete(repo.path(), "feat-dead", false).expect("cleanup dead branch");
+    }
+
+    #[test]
+    fn stale_prune_refuses_a_checkout_restored_after_lookup() {
+        let workspace = TestDir::new("recovery-restored");
+        let repo = workspace.path().join("repo");
+        let checkout = workspace.path().join("checkout");
+        let parked = workspace.path().join("parked");
+        init_repo_at(&repo);
+        git(&repo, &["worktree", "add", "-b", "topic", "../checkout"]);
+        let readme = checkout.join("README.md");
+        let original_readme = fs::read(&readme).unwrap();
+        fs::rename(&checkout, &parked).unwrap();
+        let target = find_stale_worktree(&repo, "topic").unwrap().unwrap();
+        fs::rename(&parked, &checkout).unwrap();
+
+        target.prune(&repo).expect_err("checkout is present again");
+        assert_eq!(fs::read(&readme).unwrap(), original_readme);
+        assert!(repo.join(".git/worktrees/checkout").is_dir());
+        assert!(branch_exists(&repo, "topic"));
+    }
+
+    #[test]
+    fn stale_prune_refuses_switched_or_detached_registration_head() {
+        let workspace = TestDir::new("recovery-head");
+        let repo = workspace.path().join("repo");
+        let checkout = workspace.path().join("checkout");
+        let parked = workspace.path().join("parked");
+        init_repo_at(&repo);
+        git(&repo, &["worktree", "add", "-b", "topic", "../checkout"]);
+        let original_readme = fs::read(checkout.join("README.md")).unwrap();
+        git(&repo, &["branch", "other"]);
+        fs::rename(checkout, &parked).unwrap();
+        let target = find_stale_worktree(&repo, "topic").unwrap().unwrap();
+        let head = repo.join(".git/worktrees/checkout/HEAD");
+        let detached = git(&repo, &["rev-parse", "HEAD"]).stdout;
+
+        for new_head in [b"ref: refs/heads/other\n".as_slice(), &detached] {
+            fs::write(&head, new_head).unwrap();
+            let error = target.prune(&repo).expect_err("branch no longer matches");
+            assert!(error.to_string().contains("changed"), "{error:#}");
+            assert_eq!(fs::read(&head).unwrap(), new_head);
+            assert!(branch_exists(&repo, "topic"));
+            assert!(branch_exists(&repo, "other"));
+            assert_eq!(fs::read(parked.join("README.md")).unwrap(), original_readme);
+        }
+    }
+
+    #[test]
+    fn recovery_refuses_dangling_checkout_and_ancestor_entries() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TestDir::new("recovery-dangling");
+        let repo = workspace.path().join("repo");
+        let parent = workspace.path().join("parent");
+        let checkout = parent.join("checkout");
+        let parked = workspace.path().join("parked");
+        init_repo_at(&repo);
+        fs::create_dir(&parent).unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "-b", "topic", "../parent/checkout"],
+        );
+        let original_readme = fs::read(checkout.join("README.md")).unwrap();
+        let parked_readme = parked.join("README.md");
+        fs::rename(&checkout, &parked).unwrap();
+        let target = find_stale_worktree(&repo, "topic").unwrap().unwrap();
+
+        symlink(workspace.path().join("absent"), &checkout).unwrap();
+        target
+            .prune(&repo)
+            .expect_err("dangling checkout entry exists");
+        assert_eq!(fs::read(&parked_readme).unwrap(), original_readme);
+        fs::rename(&parent, workspace.path().join("parked-parent")).unwrap();
+        symlink(workspace.path().join("absent"), &parent).unwrap();
+        target
+            .prune(&repo)
+            .expect_err("dangling checkout ancestor exists");
+        assert!(repo.join(".git/worktrees/checkout").is_dir());
+        assert!(branch_exists(&repo, "topic"));
+        assert_eq!(fs::read(&parked_readme).unwrap(), original_readme);
+    }
+
+    #[test]
+    fn recovery_refuses_multiple_registrations_for_the_same_branch() {
+        let workspace = TestDir::new("recovery-ambiguous");
+        let repo = workspace.path().join("repo");
+        init_repo_at(&repo);
+        for (branch, path, parked) in [
+            ("topic", "../first", "parked-first"),
+            ("other", "../second", "parked-second"),
+        ] {
+            git(&repo, &["worktree", "add", "-b", branch, path]);
+            fs::rename(repo.join(path), workspace.path().join(parked)).unwrap();
+        }
+        let admins = repo.join(".git/worktrees");
+        fs::write(admins.join("second/HEAD"), b"ref: refs/heads/topic\n").unwrap();
+
+        let error = find_stale_worktree(&repo, "topic").expect_err("ambiguous branch");
+        assert!(
+            error
+                .to_string()
+                .contains("multiple worktree registrations"),
+            "{error:#}"
+        );
+        assert!(admins.join("first").is_dir());
+        assert!(admins.join("second").is_dir());
+        assert!(branch_exists(&repo, "topic"));
+        assert!(branch_exists(&repo, "other"));
     }
 
     #[test]

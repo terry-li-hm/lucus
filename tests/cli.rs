@@ -1217,6 +1217,119 @@ fn list_query_and_remove_survive_out_of_band_directory_loss() {
 }
 
 #[test]
+fn named_recovery_never_invokes_global_prune() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new("named-recovery");
+    let mut parked = Vec::new();
+    for (branch, path) in [("fixture-named", "named"), ("fixture-other", "other")] {
+        git(
+            &fx.repo,
+            &fx.root,
+            &["worktree", "add", "-b", branch, &format!("../{path}")],
+        );
+        let checkout = fx.root.join(path);
+        fs::write(checkout.join("local.txt"), branch).unwrap();
+        let parked_path = fx.root.join(format!("parked-{path}"));
+        fs::rename(checkout, &parked_path).unwrap();
+        for file in [".git", "README.md", "local.txt"] {
+            let file = parked_path.join(file);
+            let contents = fs::read(&file).unwrap();
+            parked.push((file, contents));
+        }
+    }
+
+    let registrations = || {
+        stdout(&git(
+            &fx.repo,
+            &fx.root,
+            &["worktree", "list", "--porcelain"],
+        ))
+    };
+    let before = registrations();
+    let other_ref = || {
+        git(
+            &fx.repo,
+            &fx.root,
+            &["rev-parse", "refs/heads/fixture-other"],
+        )
+        .stdout
+    };
+    let other_before = other_ref();
+
+    // Block the broad command before it can touch either registration. All
+    // other commands use the same Git and fixture context as the setup.
+    let bin = fx.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let git_double = bin.join("git");
+    fs::write(
+        &git_double,
+        r#"#!/bin/sh
+set -eu
+previous=
+for argument do
+    if [ "$previous" = worktree ] && [ "$argument" = prune ]; then
+        : > "$HOME/global-prune-attempted"
+        echo 'fixture guard refused repository-wide worktree prune' >&2
+        exit 97
+    fi
+    previous=$argument
+done
+export PATH="$LUCUS_TEST_REAL_GIT_PATH"
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(git_double, fs::Permissions::from_mode(0o755)).unwrap();
+    let original_path = std::env::var_os("PATH").expect("PATH with fixture Git");
+    let guarded_path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original_path)))
+            .unwrap();
+    let output = fx
+        .lucus_command(&fx.repo, &["remove", "fixture-named"])
+        .env("PATH", guarded_path)
+        .env("LUCUS_TEST_REAL_GIT_PATH", original_path)
+        .output()
+        .expect("lucus should run with the Git guard");
+
+    assert_success(&output);
+    assert!(!fx.root.join("global-prune-attempted").exists());
+    let named_ref = git(
+        &fx.repo,
+        &fx.root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/fixture-named",
+        ],
+    );
+    assert!(named_ref.stdout.is_empty(), "named branch must be deleted");
+    assert_eq!(other_ref(), other_before);
+    let expected = before
+        .split("\n\n")
+        .filter(|record| {
+            !record
+                .lines()
+                .any(|line| line == "branch refs/heads/fixture-named")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert_ne!(
+        expected, before,
+        "fixture must start with the named registration"
+    );
+    assert_eq!(registrations(), expected);
+    for (file, contents) in parked {
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            contents,
+            "{} changed",
+            file.display()
+        );
+    }
+}
+
+#[test]
 fn stale_worktree_recovery_reports_locked_registration_retained() {
     let fx = Fixture::new("stale-locked");
     let path = new_topic(&fx);

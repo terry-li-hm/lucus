@@ -14,22 +14,16 @@ pub fn run(config: &Config, branch: &str, force: bool) -> Result<()> {
             // branch with the same merged-state protection as the normal
             // path. Hooks are skipped: there is no worktree left for them
             // to act on.
-            let stale = git::stale_worktrees(&repo_root)?;
-            if let Some(matched) = stale
-                .iter()
-                .find(|stale| stale.branch.as_deref() == Some(branch))
-            {
-                // git refuses to delete a branch still used by a registered
-                // worktree, so prune the (already dead) registration first.
-                // The branch delete below keeps its merged-state protection.
+            if let Some(matched) = git::find_stale_worktree(&repo_root, branch)? {
+                // Git refuses to delete a branch still used by a registration.
+                // Check merge policy before pruning; branch -d checks it again.
                 if !force {
                     git::ensure_branch_merged(&repo_root, branch)?;
                 }
-                git::prune_stale_worktrees(&repo_root)?;
-                matched.ensure_pruned(&repo_root)?;
+                matched.prune(&repo_root)?;
                 eprintln!(
                     "pruned stale worktree registration '{}' for branch {branch}; the working directory was already missing",
-                    matched.name
+                    matched.name()
                 );
             } else if force && git::branch_exists(&repo_root, branch)? {
                 // Only under explicit --force: finish a deletion the user
