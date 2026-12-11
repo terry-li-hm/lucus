@@ -557,6 +557,112 @@ fn list_json_flag_is_ndjson() {
     assert!(stdout(&output).contains("\"branch\":\"main\""));
 }
 
+fn add_navigation_checkout(fx: &Fixture, repo: &Path) -> PathBuf {
+    git(
+        repo,
+        &fx.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "fixture-linked",
+            "../linked checkout",
+        ],
+    );
+    fx.root.join("linked checkout").canonicalize().unwrap()
+}
+
+fn clean_navigation_row(branch: &str, path: &Path) -> String {
+    let path = path
+        .to_str()
+        .unwrap()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "{{\"branch\":\"{branch}\",\"path\":\"{path}\",\"ahead\":0,\"behind\":0,\"uncommitted\":0}}\n"
+    )
+}
+
+#[test]
+fn primary_from_linked_list_has_both_checkouts_once_from_either_side() {
+    let fx = Fixture::new("primary-list");
+    let linked = add_navigation_checkout(&fx, &fx.repo);
+    let primary = fx.repo.canonicalize().unwrap();
+    let expected =
+        clean_navigation_row("fixture-linked", &linked) + &clean_navigation_row("main", &primary);
+
+    for caller in [&primary, &linked] {
+        let output = fx.lucus_in(caller, &["--json", "list"]);
+        assert_success(&output);
+        assert_eq!(
+            stdout(&output),
+            expected,
+            "listing from {}",
+            caller.display()
+        );
+    }
+}
+
+#[test]
+fn primary_from_linked_query_finds_main_and_default_but_current_stays_local() {
+    let fx = Fixture::new("primary-query");
+    let linked = add_navigation_checkout(&fx, &fx.repo);
+    let primary = fx.repo.canonicalize().unwrap();
+
+    for caller in [&primary, &linked] {
+        for (reference, expected) in [("@", caller), ("main", &primary), ("^", &primary)] {
+            let output = fx.lucus_in(caller, &["query", reference]);
+            assert_success(&output);
+            assert_eq!(stdout(&output), format!("{}\n", expected.display()));
+        }
+    }
+}
+
+#[test]
+fn primary_from_linked_query_and_switch_find_the_configured_non_main_primary() {
+    let fx = Fixture::new("primary-configured");
+    git(&fx.repo, &fx.root, &["checkout", "-b", "release/stable"]);
+    fx.write_config("[worktree]\ndefault_branch = 'release/stable'\n");
+    let linked = add_navigation_checkout(&fx, &fx.repo);
+    let primary = fx.repo.canonicalize().unwrap();
+
+    for args in [["query", "release/stable"], ["query", "^"], ["switch", "^"]] {
+        let output = fx.lucus_in(&linked, &args);
+        assert_success(&output);
+        assert_eq!(stdout(&output), format!("{}\n", primary.display()));
+    }
+    let unattached = fx.lucus_in(&linked, &["query", "main"]);
+    assert_eq!(assert_failure(&unattached), 1);
+    assert!(stderr(&unattached).contains("no worktree found for branch main"));
+}
+
+#[test]
+fn primary_from_linked_bare_repository_has_no_primary_working_checkout() {
+    let fx = Fixture::new("primary-bare");
+    // Use the fixture's existing history, but leave only the bare repository
+    // and its linked registration in Git's inventory.
+    git(&fx.repo, &fx.root, &["config", "core.bare", "true"]);
+    let bare = fx.root.join("bare.git");
+    fs::rename(fx.repo.join(".git"), &bare).unwrap();
+    let linked = add_navigation_checkout(&fx, &bare);
+
+    let output = fx.lucus_in(&linked, &["--json", "list"]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        clean_navigation_row("fixture-linked", &linked)
+    );
+
+    let current = fx.lucus_in(&linked, &["query", "@"]);
+    assert_success(&current);
+    assert_eq!(stdout(&current), format!("{}\n", linked.display()));
+    for reference in ["main", "^"] {
+        let output = fx.lucus_in(&linked, &["query", reference]);
+        assert_eq!(assert_failure(&output), 1);
+        assert!(stderr(&output).contains("no worktree found for branch main"));
+    }
+}
+
 #[test]
 fn list_fails_outside_a_git_repository() {
     let fx = Fixture::new("list-nogit");

@@ -42,7 +42,10 @@ pub fn resolve_path(config: &Config, branch_ref: &BranchRef) -> Result<std::path
         BranchRef::Named(name) => name.clone(),
     };
 
-    git::find_worktree_by_branch(&repo_root, &branch)?
+    git::list_worktrees(&repo_root)?
+        .into_iter()
+        .find(|entry| entry.branch == branch)
+        .map(|entry| entry.path)
         .ok_or_else(|| anyhow!("no worktree found for branch {branch}"))
 }
 

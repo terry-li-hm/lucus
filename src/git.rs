@@ -226,7 +226,12 @@ pub fn previous_branch(repo_root: &Path) -> Result<String> {
     Ok(value)
 }
 
-fn verified_worktrees(repo_root: &Path) -> Result<Vec<(String, Identity)>> {
+enum WorktreeScope {
+    Mutation,
+    Navigation,
+}
+
+fn verified_worktrees(repo_root: &Path, scope: WorktreeScope) -> Result<Vec<(String, Identity)>> {
     let repo = Repository::open(repo_root)
         .with_context(|| format!("failed to open repository at {}", repo_root.display()))?;
 
@@ -265,14 +270,53 @@ fn verified_worktrees(repo_root: &Path) -> Result<Vec<(String, Identity)>> {
         entries.push((branch, identity));
     }
 
+    if matches!(scope, WorktreeScope::Navigation) && repo.is_worktree() {
+        // Keep the caller first among equal branch labels, including detached HEADs.
+        entries.extend(verified_primary_worktree(&origin)?);
+    }
+
     entries.sort_by(|(left, _), (right, _)| left.cmp(right));
     entries.dedup();
 
     Ok(entries)
 }
 
+fn verified_primary_worktree(origin: &Identity) -> Result<Option<(String, Identity)>> {
+    let output = git_at(&origin.root)?
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+        .context("failed to enumerate Git worktrees for navigation")?;
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "cannot enumerate Git worktrees for navigation: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+
+    // Git reports the primary first, even for a linked caller. Use only its
+    // path and bare marker here; the existing verified enumeration owns linked entries.
+    let mut fields = worktree_inventory_fields(&output.stdout)?;
+    let record = next_worktree_record(&mut fields)?.context("missing primary worktree record")?;
+    if record.bare {
+        return Ok(None);
+    }
+
+    let path = record.path()?;
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("cannot resolve primary worktree at {}", path.display()))?;
+    let repo = Repository::open(&path)
+        .with_context(|| format!("cannot open primary worktree at {}", path.display()))?;
+    let identity = Identity::at_root(&path, &repo)?;
+    ensure!(
+        !repo.is_worktree() && identity.admin == origin.common && identity.common == origin.common,
+        "primary worktree context mismatch at {}",
+        path.display()
+    );
+    Ok(Some((branch_for_repo(&repo)?, identity)))
+}
+
 pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeEntry>> {
-    Ok(verified_worktrees(repo_root)?
+    Ok(verified_worktrees(repo_root, WorktreeScope::Navigation)?
         .into_iter()
         .map(|(branch, id)| WorktreeEntry {
             branch,
@@ -281,8 +325,10 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeEntry>> {
         .collect())
 }
 
+// Mutation selects and pins only the caller or an existing linked registration.
+// The additional primary shown to a linked caller must never become a hook target.
 pub fn find_worktree_by_branch(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>> {
-    for (name, identity) in verified_worktrees(repo_root)? {
+    for (name, identity) in verified_worktrees(repo_root, WorktreeScope::Mutation)? {
         if name == branch {
             identity.pin_target()?;
             return Ok(Some(identity.root));
@@ -766,8 +812,14 @@ pub fn ensure_worktree_attached_to_branch(
 }
 
 pub fn worktree_stats(worktree_path: &Path) -> Result<WorktreeStats> {
+    // Listing another checkout must not refresh its index on disk.
     let output = git_command(worktree_path)?
-        .args(["status", "--porcelain=v2", "--branch"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ])
         .output()
         .with_context(|| {
             format!(
@@ -1128,42 +1180,14 @@ fn creation_protected_roots(repo_root: &Path) -> Result<Vec<PathBuf>> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
 
-    // Git lists the primary and all linked worktrees regardless of the caller.
-    // NUL framing preserves native path bytes, including embedded newlines.
-    let mut fields = output
-        .stdout
-        .strip_suffix(b"\0")
-        .context("incomplete Git worktree inventory")?
-        .split(|&byte| byte == 0);
+    let mut fields = worktree_inventory_fields(&output.stdout)?;
     let mut roots = Vec::new();
-    while let Some(field) = fields.next() {
-        let path = field
-            .strip_prefix(b"worktree ")
-            .context("missing path in Git worktree inventory")?;
-        let mut bare = false;
-        loop {
-            let field = fields.next().context("incomplete Git worktree record")?;
-            if field.is_empty() {
-                break;
-            }
-            bare |= field == b"bare";
-        }
-        if bare {
+    while let Some(record) = next_worktree_record(&mut fields)? {
+        if record.bare {
             continue;
         }
 
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            Path::new(std::ffi::OsStr::from_bytes(path))
-        };
-        #[cfg(not(unix))]
-        let path = Path::new(std::str::from_utf8(path).context("invalid Git worktree path")?);
-        ensure!(
-            path.is_absolute(),
-            "invalid Git worktree path: {}",
-            path.display()
-        );
+        let path = record.path()?;
         match path.canonicalize() {
             Ok(root) => roots.push(root),
             // A registration whose directory is gone has no live root to protect.
@@ -1186,6 +1210,57 @@ fn creation_protected_roots(repo_root: &Path) -> Result<Vec<PathBuf>> {
         source.display()
     );
     Ok(roots)
+}
+
+struct WorktreeRecord<'a> {
+    raw_path: &'a [u8],
+    bare: bool,
+}
+
+impl WorktreeRecord<'_> {
+    fn path(&self) -> Result<&Path> {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(std::ffi::OsStr::from_bytes(self.raw_path))
+        };
+        #[cfg(not(unix))]
+        let path =
+            Path::new(std::str::from_utf8(self.raw_path).context("invalid Git worktree path")?);
+        ensure!(
+            path.is_absolute(),
+            "invalid Git worktree path: {}",
+            path.display()
+        );
+        Ok(path)
+    }
+}
+
+fn worktree_inventory_fields(stdout: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
+    // NUL framing preserves native path bytes, including embedded newlines.
+    Ok(stdout
+        .strip_suffix(b"\0")
+        .context("incomplete Git worktree inventory")?
+        .split(|&byte| byte == 0))
+}
+
+fn next_worktree_record<'a>(
+    fields: &mut impl Iterator<Item = &'a [u8]>,
+) -> Result<Option<WorktreeRecord<'a>>> {
+    let Some(field) = fields.next() else {
+        return Ok(None);
+    };
+    let raw_path = field
+        .strip_prefix(b"worktree ")
+        .context("missing path in Git worktree inventory")?;
+    let mut bare = false;
+    loop {
+        let field = fields.next().context("incomplete Git worktree record")?;
+        if field.is_empty() {
+            return Ok(Some(WorktreeRecord { raw_path, bare }));
+        }
+        bare |= field == b"bare";
+    }
 }
 
 /// Validate a user-supplied branch name without rewriting it.
