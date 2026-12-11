@@ -1097,18 +1097,36 @@ pub fn ensure_branch_merged(repo_root: &Path, branch: &str) -> Result<()> {
 }
 
 pub fn branch_exists(repo_root: &Path, branch: &str) -> Result<bool> {
-    let output = git_command(repo_root)?
-        .args(["show-ref", "--verify", "--quiet"])
-        .arg("--")
-        .arg(format!("refs/heads/{branch}"))
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to verify branch {branch} in {}",
-                repo_root.display()
-            )
-        })?;
-    Ok(output.status.success())
+    let lookup_context = || {
+        format!(
+            "failed to verify branch {branch:?} in {}",
+            repo_root.display()
+        )
+    };
+    let repo = Repository::open(repo_root).with_context(lookup_context)?;
+    Identity::at_root(repo_root, &repo).with_context(lookup_context)?;
+
+    let name = format!("refs/heads/{branch}");
+    ensure!(
+        !name.contains('\0') && git2::Reference::is_valid_name(&name),
+        "invalid ref name for branch {branch:?}"
+    );
+    // Only a missing ref proves absence. A missing symbolic target or object
+    // means a ref was found but cannot be verified.
+    let reference = match repo.find_reference(&name) {
+        Ok(reference) => reference,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(lookup_context),
+    };
+    let resolved = reference
+        .resolve()
+        .with_context(|| format!("cannot resolve ref for branch {branch:?}"))?;
+    let target = resolved
+        .target()
+        .with_context(|| format!("cannot verify resolved ref for branch {branch:?}"))?;
+    repo.find_object(target, None)
+        .with_context(|| format!("cannot verify object {target} for branch {branch:?}"))?;
+    Ok(true)
 }
 
 pub fn branch_delete(repo_root: &Path, branch: &str, force: bool) -> Result<()> {
@@ -1491,6 +1509,49 @@ mod tests {
             .arg(format!("refs/heads/{branch}"));
         isolate_git(&mut cmd);
         cmd.status().expect("git show-ref should run").success()
+    }
+
+    #[test]
+    fn branch_probe_distinguishes_existing_and_missing_branches() {
+        let repo = init_repo("branch-probe-existing");
+
+        assert!(super::branch_exists(repo.path(), "main").expect("look up main"));
+        assert!(!super::branch_exists(repo.path(), "absent").expect("look up absent branch"));
+    }
+
+    #[test]
+    fn branch_probe_distinguishes_malformed_ref_from_missing_branch() {
+        let repo = init_repo("branch-probe-malformed");
+        let reference = repo.path().join(".git/refs/heads/malformed");
+        let contents = b"not an object ID\n";
+        fs::write(&reference, contents).expect("write malformed test ref");
+
+        let result = super::branch_exists(repo.path(), "malformed");
+
+        assert_eq!(fs::read(&reference).expect("read malformed ref"), contents);
+        assert!(
+            result.is_err(),
+            "expected a malformed ref error: {result:?}"
+        );
+    }
+
+    #[test]
+    fn branch_probe_distinguishes_missing_object_from_missing_branch() {
+        let repo = init_repo("branch-probe-missing-object");
+        let reference = repo.path().join(".git/refs/heads/missing-object");
+        let contents = b"1111111111111111111111111111111111111111\n";
+        fs::write(&reference, contents).expect("write ref to a missing object");
+
+        let result = super::branch_exists(repo.path(), "missing-object");
+
+        assert_eq!(
+            fs::read(&reference).expect("read missing-object ref"),
+            contents
+        );
+        assert!(
+            result.is_err(),
+            "expected a missing object error: {result:?}"
+        );
     }
 
     #[test]
