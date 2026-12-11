@@ -79,11 +79,7 @@ pub fn copy_env_files(
         // else) may have already placed at the destination. If a later
         // write fails, the unrecorded destination stays behind as a dirty
         // path that fails rollback eligibility, preserving the worktree.
-        let mut destination_file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-        {
+        let mut destination_file = match create_copy_destination(&destination) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 anyhow::bail!(
@@ -114,6 +110,19 @@ pub fn copy_env_files(
     }
 
     Ok(())
+}
+
+fn create_copy_destination(destination: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // Restrict access at creation; the source permissions are applied after streaming.
+        options.mode(0o600);
+    }
+    options.open(destination)
 }
 
 pub fn ensure_gitignore(repo_root: &Path, target_path: &Path) -> Result<()> {
@@ -319,6 +328,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_destination_starts_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = TestDir::new("copy-destination-mode");
+        let destination = super::create_copy_destination(&scratch.path().join("blank"))
+            .expect("empty copy destination should be created");
+        let mode = destination
+            .metadata()
+            .expect("destination metadata should be readable")
+            .permissions()
+            .mode();
+
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "new copy destination has group or other access (mode {:#o})",
+            mode & 0o777
+        );
     }
 
     #[test]
