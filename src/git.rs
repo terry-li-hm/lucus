@@ -966,22 +966,90 @@ pub fn resolve_worktree_path(template: &str, repo_root: &Path, branch: &str) -> 
         repo_root.join(raw_path)
     };
     let normalized = normalize_absolute_path(&absolute)?;
-    let repo_canonical = repo_root.canonicalize().with_context(|| {
+    let protected_roots = creation_protected_roots(repo_root)?;
+    let physical = canonicalize_deepest_existing(&normalized)?;
+
+    for root in protected_roots {
+        ensure!(
+            !physical.starts_with(&root),
+            "resolved worktree path {} is inside source repository {}",
+            physical.display(),
+            root.display()
+        );
+    }
+
+    Ok(normalized)
+}
+
+fn creation_protected_roots(repo_root: &Path) -> Result<Vec<PathBuf>> {
+    let output = git_at(repo_root)?
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+        .context("failed to enumerate Git worktrees for creation")?;
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "cannot enumerate Git worktrees for creation: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+
+    // Git lists the primary and all linked worktrees regardless of the caller.
+    // NUL framing preserves native path bytes, including embedded newlines.
+    let mut fields = output
+        .stdout
+        .strip_suffix(b"\0")
+        .context("incomplete Git worktree inventory")?
+        .split(|&byte| byte == 0);
+    let mut roots = Vec::new();
+    while let Some(field) = fields.next() {
+        let path = field
+            .strip_prefix(b"worktree ")
+            .context("missing path in Git worktree inventory")?;
+        let mut bare = false;
+        loop {
+            let field = fields.next().context("incomplete Git worktree record")?;
+            if field.is_empty() {
+                break;
+            }
+            bare |= field == b"bare";
+        }
+        if bare {
+            continue;
+        }
+
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(std::ffi::OsStr::from_bytes(path))
+        };
+        #[cfg(not(unix))]
+        let path = Path::new(std::str::from_utf8(path).context("invalid Git worktree path")?);
+        ensure!(
+            path.is_absolute(),
+            "invalid Git worktree path: {}",
+            path.display()
+        );
+        match path.canonicalize() {
+            Ok(root) => roots.push(root),
+            // A registration whose directory is gone has no live root to protect.
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("cannot resolve Git worktree at {}", path.display()));
+            }
+        }
+    }
+    let source = repo_root.canonicalize().with_context(|| {
         format!(
             "failed to canonicalize repository root {}",
             repo_root.display()
         )
     })?;
-    let physical = canonicalize_deepest_existing(&normalized)?;
-
     ensure!(
-        !physical.starts_with(&repo_canonical),
-        "resolved worktree path {} is inside source repository {}",
-        physical.display(),
-        repo_canonical.display()
+        roots.contains(&source),
+        "Git worktree inventory did not include source repository {}",
+        source.display()
     );
-
-    Ok(normalized)
+    Ok(roots)
 }
 
 /// Validate a user-supplied branch name without rewriting it.
@@ -1046,7 +1114,7 @@ pub fn validate_branch_name(branch: &str) -> Result<&str> {
 /// so a plain `canonicalize` fails; a purely lexical normalization misses
 /// symlinked ancestors (for example `/var` -> `/private/var` on macOS or a
 /// symlinked checkout). Comparing this physically resolved form against the
-/// canonical repository root keeps the in-repo guard consistent across
+/// canonical checkout roots keeps the in-repo guard consistent across
 /// platforms and symlink layouts.
 fn canonicalize_deepest_existing(path: &Path) -> Result<PathBuf> {
     let mut pending: Vec<std::ffi::OsString> = Vec::new();
@@ -1590,6 +1658,36 @@ mod tests {
         worktree_remove(repo.path(), &live, false).expect("cleanup");
         branch_delete(repo.path(), "feat-live", false).expect("cleanup branch");
         branch_delete(repo.path(), "feat-dead", false).expect("cleanup dead branch");
+    }
+
+    #[test]
+    fn creation_planning_covers_all_live_checkout_roots() {
+        use std::collections::BTreeSet;
+
+        let workspace = TestDir::new("creation-roots");
+        let primary = workspace.path().join("primary");
+        let first = workspace.path().join("first");
+        let second = workspace.path().join("second");
+        init_repo_at(&primary);
+        git(&primary, &["worktree", "add", "-b", "first", "../first"]);
+        git(&primary, &["worktree", "add", "--detach", "../second"]);
+
+        let expected: BTreeSet<_> = [&primary, &first, &second]
+            .into_iter()
+            .map(|root| root.canonicalize().expect("checkout root should exist"))
+            .collect();
+        for caller in [&primary, &first, &second] {
+            let actual: BTreeSet<_> = creation_protected_roots(caller)
+                .expect("creation planning should enumerate checkout roots")
+                .into_iter()
+                .collect();
+            assert_eq!(
+                actual,
+                expected,
+                "wrong protected checkout roots when planning from {}",
+                caller.display()
+            );
+        }
     }
 
     #[test]
